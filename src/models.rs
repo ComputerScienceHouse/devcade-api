@@ -1,10 +1,6 @@
 use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
-use sqlx::{
-    postgres::{PgHasArrayType, PgTypeInfo},
-    types::chrono::NaiveDate,
-    FromRow, Pool, Postgres,
-};
+use sqlx::{types::chrono::NaiveDate, FromRow, Pool, Postgres};
 use utoipa::{self, ToSchema};
 
 #[derive(Serialize, Deserialize, FromRow, ToSchema, Clone, PartialEq)]
@@ -74,12 +70,6 @@ pub struct Tag {
     pub name: String,
     #[schema(example = "Required CSH Authentication to Access")]
     pub description: String,
-}
-
-impl PgHasArrayType for Tag {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_name("_tags")
-    }
 }
 
 #[derive(sqlx::Type, Serialize, Deserialize, Clone, ToSchema, Debug, PartialEq)]

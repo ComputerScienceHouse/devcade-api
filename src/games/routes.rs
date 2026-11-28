@@ -1,3 +1,4 @@
+use crate::error::{self, prelude::*, Error};
 use crate::{
     games::flatpak::FlatpakFile,
     models::{AppState, Game, GameWithTags},
@@ -5,17 +6,19 @@ use crate::{
 };
 use actix_multipart::form::{tempfile::TempFile, text::Text, MultipartForm};
 use actix_web::{
-    delete, get, post, put,
+    delete, get,
+    http::{header, StatusCode},
+    post, put,
     web::{Data, Json, Path},
     HttpResponse, Responder,
 };
-use aws_sdk_s3::{types::ByteStream, Client};
+use aws_sdk_s3::{presigning::PresigningConfig, primitives::ByteStream, Client};
 use chrono::prelude::*;
 use lazy_static::lazy_static;
 use memmap::Mmap;
 use serde::{Deserialize, Serialize};
-use sqlx::{query, query_as};
-use std::{env, error::Error, fmt};
+use sqlx::{query, query_as, Connection};
+use std::{env, fmt, time::Duration};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -35,14 +38,14 @@ impl GameError {
         }
     }
 }
-impl Error for GameError {}
+impl std::error::Error for GameError {}
 impl fmt::Display for GameError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "GameError: {}", self.reason)
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct GameData {
     #[schema(example = "BrickBreaker")]
     name: String,
@@ -110,9 +113,10 @@ impl ImageComponent {
     )
 )]
 #[get("/")]
-pub async fn get_all_games(state: Data<AppState>) -> impl Responder {
-    match query_as::<_, GameWithTags>(
-        "
+pub async fn get_all_games(state: Data<AppState>) -> error::Result<impl Responder> {
+    Ok(HttpResponse::Ok().json(
+        query_as::<_, GameWithTags>(
+            "
         SELECT game.*,
             ROW(users.*)::users AS \"user\",
             array_remove(ARRAY_AGG(tags.*), NULL) AS \"tags\"
@@ -122,20 +126,13 @@ pub async fn get_all_games(state: Data<AppState>) -> impl Responder {
         LEFT JOIN users ON game.author = users.id
         GROUP BY game.id, users.id ORDER BY name ASC
         ",
-    )
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(games) => HttpResponse::Ok().json(games),
-        Err(e) => HttpResponse::InternalServerError().body(e.to_string()),
-    }
+        )
+        .fetch_all(&state.db)
+        .await?,
+    ))
 }
 
-async fn verify_and_upload_game(
-    game: TempFile,
-    s3: &Client,
-    uuid: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+async fn verify_and_upload_game(game: TempFile, s3: &Client, uuid: &str) -> error::Result<String> {
     let game_content_type = game
         .content_type
         .as_ref()
@@ -144,7 +141,8 @@ async fn verify_and_upload_game(
     if game_content_type != "application/vnd.flatpak"
         && game_content_type != "application/octet-stream"
     {
-        return Err(Box::new(GameError::new("Game provided is not a Flatpak!")));
+        return Err(anyhow::anyhow!("Game provided is not a Flatpak!"))
+            .status(StatusCode::PRECONDITION_FAILED);
     }
     // Afaik, this is only unsafe because outside processes (read: the OS) could
     // write to our file unsynchronized
@@ -154,29 +152,32 @@ async fn verify_and_upload_game(
     let flatpak_ref: String = flatpak.get_metadata_key("ref")?;
     let components: Vec<&str> = flatpak_ref.split('/').collect();
     if components[0] != "app" {
-        return Err(Box::new(GameError::new("Flatpak must be of type app")));
+        return Err(anyhow::anyhow!("Flatpak must be of type app"))
+            .status(StatusCode::PRECONDITION_FAILED);
     }
     let app_id = format!("edu.rit.csh.devcade.game.id-{uuid}");
     if components[1] != app_id {
-        return Err(Box::new(GameError::new(&format!(
+        return Err(anyhow::anyhow!(
             "Flatpak app id {} must be {app_id}",
             components[1]
-        ))));
+        ))
+        .status(StatusCode::PRECONDITION_FAILED);
     }
     if components[2] != "x86_64" {
-        return Err(Box::new(GameError::new(
-            "Flatpak architecture must be x86_64",
-        )));
+        return Err(anyhow::anyhow!("Flatpak architecture must be x86_64",))
+            .status(StatusCode::PRECONDITION_FAILED);
     }
     if components[3] != "master" {
-        return Err(Box::new(GameError::new("Flatpak branch must be master")));
+        return Err(anyhow::anyhow!("Flatpak branch must be master"))
+            .status(StatusCode::PRECONDITION_FAILED);
     }
 
     let _ = s3
         .put_object()
         .key(format!("{}/{}.flatpak", uuid, uuid))
+        .content_type("application/vnd.flatpak")
         .body(ByteStream::from_path(game.file.path()).await?)
-        .bucket(&GAMES_BUCKET.to_string())
+        .bucket(GAMES_BUCKET.to_string())
         .send()
         .await?;
     Ok(hash)
@@ -208,7 +209,7 @@ async fn verify_and_upload_image(
             //image_content_type.subtype()
         ))
         .body(ByteStream::from_path(image.file.path()).await?)
-        .bucket(&GAMES_BUCKET.to_string())
+        .bucket(&*GAMES_BUCKET)
         .send()
         .await?;
     Ok(())
@@ -337,79 +338,72 @@ pub async fn get_game(state: Data<AppState>, path: Path<(String,)>) -> impl Resp
 pub async fn edit_game(
     state: Data<AppState>,
     path: Path<(String,)>,
-    game_data: Json<GameData>,
-) -> impl Responder {
+    Json(game_data): Json<GameData>,
+) -> Result<impl Responder, crate::error::Error> {
     let (id,) = path.into_inner();
-    let mut transaction = state.db.begin().await.unwrap();
-    match query_as::<_, Game>("SELECT * FROM game WHERE id = $1")
-        .bind(&id)
-        .fetch_one(&mut transaction)
-        .await
-    {
-        Ok(game) => {
-            match query("UPDATE game SET name = $1, description = $2 WHERE id = $3")
-                .bind(game_data.name.clone())
-                .bind(game_data.description.clone())
-                .bind(&id)
-                .execute(&mut transaction)
-                .await
-            {
-                Ok(_) => {
-                    if let Err(e) = query("DELETE FROM game_tags WHERE game_id =  $1")
+    let game = {
+        let id = id.clone();
+        let game_data = game_data.clone();
+        state
+            .db
+            .acquire()
+            .await?
+            .transaction(|transaction| {
+                Box::pin(async move {
+                    let game = query_as::<_, Game>("SELECT * FROM game WHERE id = $1")
                         .bind(&id)
-                        .execute(&mut transaction)
+                        .fetch_one(&mut **transaction)
                         .await
-                    {
-                        let _ = transaction.rollback().await;
-                        return HttpResponse::InternalServerError().body(e.to_string());
-                    };
-                    for tag_name in game_data.tags.clone() {
-                        if let Err(e) = query("INSERT INTO game_tags VALUES ($1, $2)")
+                        .status(StatusCode::NOT_FOUND)
+                        .context(format!("Game {id} not found"))?;
+                    query("UPDATE game SET name = $1, description = $2 WHERE id = $3")
+                        .bind(game_data.name)
+                        .bind(game_data.description)
+                        .bind(&id)
+                        .execute(&mut **transaction)
+                        .await
+                        .context("Update game")?;
+                    query("DELETE FROM game_tags WHERE game_id =  $1")
+                        .bind(&id)
+                        .execute(&mut **transaction)
+                        .await
+                        .context("Delete game tags")?;
+                    for tag_name in game_data.tags {
+                        query("INSERT INTO game_tags VALUES ($1, $2)")
                             .bind(&id)
                             .bind(tag_name)
-                            .execute(&mut transaction)
+                            .execute(&mut **transaction)
                             .await
-                        {
-                            let _ = transaction.rollback().await;
-                            return HttpResponse::BadRequest().body(e.to_string());
-                        }
+                            .context("Add game tag")?;
                     }
-                    let _ = transaction.commit().await;
-                    HttpResponse::Ok().json(Game {
-                        id,
-                        author: game.author,
-                        upload_date: game.upload_date,
-                        name: game_data.name.clone(),
-                        hash: game.hash,
-                        description: game_data.description.clone(),
-                    })
-                }
-                Err(e) => {
-                    let _ = transaction.rollback().await;
-                    HttpResponse::InternalServerError().body(e.to_string())
-                }
-            }
-        }
-        Err(_) => {
-            let _ = transaction.rollback().await;
-            HttpResponse::BadRequest().body("Game ID Does Not Exist")
-        }
-    }
+                    Ok::<_, Error>(game)
+                })
+            })
+            .await
+    }?;
+    Ok(HttpResponse::Ok().json(Game {
+        id,
+        author: game.author,
+        upload_date: game.upload_date,
+        name: game_data.name,
+        hash: game.hash,
+        description: game_data.description,
+    }))
 }
 
 async fn delete_recursively(s3: &Client, id: &str) -> Result<(), Box<dyn std::error::Error>> {
     s3.delete_object()
-        .bucket(&GAMES_BUCKET.to_string())
+        .bucket(&*GAMES_BUCKET)
         .key(format!("{}/{}.flatpak", id, id))
         .send()
         .await?;
     s3.delete_object()
-        .bucket(&GAMES_BUCKET.to_string())
+        .bucket(&*GAMES_BUCKET)
         .key(format!("{}/icon", id))
         .send()
         .await?;
     s3.delete_object()
-        .bucket(&GAMES_BUCKET.to_string())
+        .bucket(&*GAMES_BUCKET)
         .key(format!("{}/banner", id))
         .send()
         .await?;
@@ -486,15 +480,24 @@ pub async fn get_binary(state: Data<AppState>, path: Path<(String,)>) -> impl Re
     {
         return HttpResponse::BadRequest().body("Game ID Does Not Exist");
     }
+    redirect_s3(state, &format!("{id}/{id}.flatpak")).await
+}
+
+async fn redirect_s3(state: Data<AppState>, key: &str) -> HttpResponse {
     match state
         .s3
         .get_object()
-        .bucket(&GAMES_BUCKET.to_string())
-        .key(format!("{}/{}.flatpak", id, id))
-        .send()
+        .bucket(&*GAMES_BUCKET)
+        .key(key)
+        .presigned(
+            PresigningConfig::expires_in(Duration::from_secs(60))
+                .expect("Failed to make presigning config..?"),
+        )
         .await
     {
-        Ok(objout) => HttpResponse::Ok().streaming(objout.body),
+        Ok(presigned) => HttpResponse::TemporaryRedirect()
+            .insert_header((header::LOCATION, presigned.uri()))
+            .body(format!("Redirecting to {}", presigned.uri())),
         Err(e) => HttpResponse::InternalServerError().body(format!("Error getting object: {}", e)),
     }
 }
@@ -574,24 +577,8 @@ pub async fn get_banner(state: Data<AppState>, path: Path<(String,)>) -> impl Re
     {
         return HttpResponse::BadRequest().body("Game ID Does Not Exist");
     }
-    match state
-        .s3
-        .get_object()
-        .bucket(&GAMES_BUCKET.to_string())
-        .key(format!("{}/banner", id))
-        .send()
-        .await
-    {
-        Ok(objout) => {
-            let bytestream = objout.body.collect().await;
-            match bytestream {
-                Ok(bytes) => HttpResponse::Ok().body(bytes.into_bytes()),
-                Err(e) => HttpResponse::InternalServerError()
-                    .body(format!("Error getting object body: {}", e)),
-            }
-        }
-        Err(e) => HttpResponse::InternalServerError().body(format!("Error getting object: {}", e)),
-    }
+
+    redirect_s3(state, &format!("{id}/banner")).await
 }
 
 #[utoipa::path(
@@ -654,24 +641,7 @@ pub async fn get_icon(state: Data<AppState>, path: Path<(String,)>) -> impl Resp
     {
         return HttpResponse::BadRequest().body("Game ID Does Not Exist");
     }
-    match state
-        .s3
-        .get_object()
-        .bucket(&GAMES_BUCKET.to_string())
-        .key(format!("{}/icon", id))
-        .send()
-        .await
-    {
-        Ok(objout) => {
-            let bytestream = objout.body.collect().await;
-            match bytestream {
-                Ok(bytes) => HttpResponse::Ok().body(bytes.into_bytes()),
-                Err(e) => HttpResponse::InternalServerError()
-                    .body(format!("Error getting object body: {}", e)),
-            }
-        }
-        Err(e) => HttpResponse::InternalServerError().body(format!("Error getting object: {}", e)),
-    }
+    redirect_s3(state, &format!("{id}/icon")).await
 }
 
 #[utoipa::path(

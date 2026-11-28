@@ -64,7 +64,7 @@ impl FlatpakFile {
         }
         Err(FlatpakMetadataError::MissingKey(key.to_string()))
     }
-    pub fn load<T: AsRef<[u8]>>(bytes: T) -> Result<Self, FlatpakDecodingError> {
+    pub fn load<T: AsRef<[u8]> + 'static>(bytes: T) -> Result<Self, FlatpakDecodingError> {
         let variant = Variant::from_data_with_type(bytes, &FLATPAK_FILE_VARIANT);
         let metadata = variant.child_value(0);
         if !metadata.is_container() {

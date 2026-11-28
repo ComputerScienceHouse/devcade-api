@@ -8,8 +8,10 @@ use crate::{
 use actix_web::body::BoxBody;
 use actix_web::web::{self, scope, Data};
 use actix_web::HttpResponse;
-use aws_sdk_s3 as s3;
-use aws_sdk_s3::Endpoint;
+use aws_sdk_s3::{
+    self as s3,
+    config::endpoint::{Endpoint, EndpointFuture, Params, ResolveEndpoint},
+};
 
 use sqlx::postgres::PgPoolOptions;
 use std::env;
@@ -108,23 +110,30 @@ pub async fn open_api_spec() -> HttpResponse<BoxBody> {
     HttpResponse::Ok().json(openapi)
 }
 
+#[derive(Debug)]
+struct RadosGwEndpointResolver {
+    url: String,
+}
+impl ResolveEndpoint for RadosGwEndpointResolver {
+    fn resolve_endpoint(&self, params: &Params) -> EndpointFuture<'_> {
+        let full_url = format!("{}/{}", self.url, params.bucket().unwrap_or(""));
+        EndpointFuture::ready(Ok(Endpoint::builder().url(full_url).build()))
+    }
+}
+
 pub async fn get_app_data() -> Data<AppState> {
-    let shared_config = aws_config::load_from_env().await;
+    let shared_config = aws_config::load_defaults(aws_config::BehaviorVersion::v2026_11_17()).await;
 
     // Create an S3 config from the shared config and override the endpoint resolver.
     let s3_config = s3::config::Builder::from(&shared_config)
-        .endpoint_resolver(Endpoint::immutable(
-            env::var("S3_ENDPOINT")
-                .unwrap_or("https://s3.csh.rit.edu".to_string())
-                .parse()
-                .unwrap(),
-        ))
-        //.endpoint_resolver(s3::Endpoint::immutable("https://s3.csh.rit.edu".parse().unwrap()))
+        .endpoint_resolver(RadosGwEndpointResolver {
+            url: env::var("S3_ENDPOINT").unwrap_or("https://s3.csh.rit.edu".to_string()),
+        })
         .build();
     let s3_conn = s3::Client::from_conf(s3_config);
 
     let pool = PgPoolOptions::new()
-        .connect(&env::var("SQL_URI").unwrap())
+        .connect(&env::var("SQL_URI").expect("No SQL_URI provided"))
         .await
         .unwrap();
     Data::new(AppState {
